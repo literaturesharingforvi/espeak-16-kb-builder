@@ -18,6 +18,7 @@ add_library(ttsespeak SHARED ttsespeak_jni.c)
 
 target_include_directories(ttsespeak PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/espeak-ng/src/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/espeak-ng/src/ucd-tools/src/include
 )
 
 target_link_libraries(ttsespeak PRIVATE
