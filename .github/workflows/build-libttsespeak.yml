@@ -1,0 +1,97 @@
+name: Build 16 KB libttsespeak.so
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clone eSpeak NG 1.52.0 source
+        run: |
+          git clone --depth 1 --branch 1.52.0 https://github.com/espeak-ng/espeak-ng.git espeak-ng
+
+      - name: Locate or install Android NDK (r28+ preferred)
+        id: ndk
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          NDK_PATH=""
+
+          if [ -d "$SDK_ROOT/ndk" ]; then
+            EXISTING=$(ls -1 "$SDK_ROOT/ndk" | grep -E '^(28|29|3[0-9])\.' | sort -V | tail -n 1 || true)
+            if [ -n "$EXISTING" ]; then
+              NDK_PATH="$SDK_ROOT/ndk/$EXISTING"
+            fi
+          fi
+
+          if [ -z "$NDK_PATH" ] && [ -x "$SDKMANAGER" ]; then
+            LIST_OUT=$("$SDKMANAGER" --list 2>/dev/null || true)
+            LATEST_PKG=$(printf '%s\n' "$LIST_OUT" | grep -oE 'ndk;(28|29|3[0-9])\.[0-9]+\.[0-9]+' | sort -uV | tail -n 1 || true)
+            if [ -n "$LATEST_PKG" ]; then
+              set +o pipefail
+              yes | "$SDKMANAGER" "$LATEST_PKG"
+              set -o pipefail
+              VER="${LATEST_PKG#ndk;}"
+              NDK_PATH="$SDK_ROOT/ndk/$VER"
+            fi
+          fi
+
+          if [ -z "$NDK_PATH" ]; then
+            NDK_PATH="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          fi
+
+          echo "Using NDK: $NDK_PATH"
+          if [ -z "$NDK_PATH" ] || [ ! -f "$NDK_PATH/build/cmake/android.toolchain.cmake" ]; then
+            echo "ERROR: Android NDK toolchain not found."
+            exit 1
+          fi
+          echo "ndk_path=$NDK_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Build libttsespeak.so for all 4 ABIs
+        env:
+          NDK: ${{ steps.ndk.outputs.ndk_path }}
+        run: |
+          mkdir -p out
+          for ABI in arm64-v8a armeabi-v7a x86 x86_64; do
+            echo "=== Building $ABI ==="
+            cmake -S . -B "build-$ABI" \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="$ABI" \
+              -DANDROID_PLATFORM=android-24 \
+              -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+            cmake --build "build-$ABI" --target ttsespeak -j"$(nproc)"
+            mkdir -p "out/$ABI"
+            cp "build-$ABI/libttsespeak.so" "out/$ABI/libttsespeak.so"
+            STRIP="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+            if [ -x "$STRIP" ]; then
+              "$STRIP" --strip-unneeded "out/$ABI/libttsespeak.so"
+            fi
+          done
+
+      - name: Verify 16 KB ELF alignment and JNI symbols
+        env:
+          NDK: ${{ steps.ndk.outputs.ndk_path }}
+        run: |
+          OBJDUMP="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+          NM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          for ABI in arm64-v8a armeabi-v7a x86 x86_64; do
+            SO="out/$ABI/libttsespeak.so"
+            echo "=== Alignment check: $SO ==="
+            ls -lh "$SO"
+            "$OBJDUMP" -p "$SO" | grep LOAD
+            echo "=== JNI symbols: $SO ==="
+            "$NM" -D "$SO" | grep "Java_com_reecedunn_espeak_SpeechSynthesis_"
+          done
+
+      - name: Upload built jniLibs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libttsespeak-16kb-jniLibs
+          path: out/
